@@ -1,9 +1,9 @@
 """The ingestion quality gate as native Spark expressions.
 
-`validation.py` is the reference: it applies the rules with pandas, one file at a time.
-This module applies the same rules inside Spark, so the Databricks pipeline can validate
-many files in parallel without moving rows through Python. A parity test keeps the two in
-sync (tests/test_spark_rules.py). The rules and their order are in docs/data-contract.md.
+These are the only copy of the rules. The Databricks pipeline and the local runner both
+call them, so many files are validated in parallel without moving rows through Python.
+Tests give explicit input rows and the verdict each must get (tests/test_spark_rules.py).
+The rules and their order are in docs/data-contract.md.
 
 Everything here builds `Column` expressions. Nothing runs until Spark evaluates them, and
 no Python UDF is involved, so Spark can optimize the whole plan.
@@ -12,7 +12,7 @@ Three Spark behaviours shape the code:
 
 * **NULL means "unknown", not "false".** `NULL > 0` is NULL, and `NOT NULL` is still NULL.
   A rule written as "invalid when NOT (x > 0)" would let a missing `x` through. Each rule
-  is wrapped so that unknown counts as invalid, like pandas' `fillna(True)`.
+  is wrapped so that unknown counts as invalid (see `_unless`).
 * **Parsing never raises.** Spark 4 runs in ANSI mode, where a plain `cast` of bad text
   fails the whole job. The `try_*` functions return NULL instead, which the rules then
   reject row by row.
@@ -26,7 +26,7 @@ from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
 # Wider than the warehouse's decimal(18, 2) on purpose: rounding happens when a value is
-# stored, not when a rule compares it, so `price <= face` sees what pandas sees.
+# stored, not when a rule compares it, so `price <= face` compares the values as written.
 PARSE_DECIMAL = "decimal(38, 10)"
 STORED_DECIMAL = "decimal(18, 2)"
 TRANSACTION_ID_SEPARATOR = "|"
@@ -34,10 +34,10 @@ ROW_SEPARATOR = "\x1f"  # ASCII "unit separator": can't appear in a CSV field by
 
 
 def _strip(column: Column) -> Column:
-    """Remove surrounding whitespace the way Python's `str.strip` does.
+    """Remove surrounding whitespace of any kind.
 
     `F.trim` only removes spaces, so a tab, a line break or a non-breaking space would
-    survive and the two engines would read the same text differently.
+    survive and a value like "\\t100,00" would be read differently from "100,00".
     """
     return F.regexp_replace(column, r"(?U)^\s+|\s+$", "")
 
@@ -53,7 +53,7 @@ def _text(name: str) -> Column:
 def br_date(name: str) -> Column:
     """`dd/mm/yyyy` text to a date, NULL when it can't be read.
 
-    `d/M/yyyy` accepts unpadded days and months ("5/1/2026"), like pandas does.
+    `d/M/yyyy` accepts unpadded days and months ("5/1/2026") as well as padded ones.
     """
     return F.try_to_date(_strip(F.col(name)), "d/M/yyyy")
 
@@ -84,8 +84,7 @@ _CNPJ_WEIGHTS_2 = [6, *_CNPJ_WEIGHTS_1]
 def document_is_valid(name: str) -> Column:
     """True for a CPF (11 digits) or CNPJ (14 digits) with correct check digits.
 
-    The Spark twin of `documents.is_valid_document`. A missing or malformed value is
-    False, never NULL.
+    A missing or malformed value is False, never NULL.
     """
     digits = F.regexp_replace(F.coalesce(F.col(name), F.lit("")), r"[^0-9]", "")
     all_same_digit = digits.rlike(r"^(\d)\1+$")
@@ -202,8 +201,9 @@ def rate_acquisitions(df: DataFrame, file_key: list[str]) -> DataFrame:
 def derived_transaction_id(fund_code: str) -> Column:
     """The settlement ID for layouts whose files don't carry one.
 
-    The Spark twin of `validation.derive_transaction_id`: same fields, same order, same
-    separator, and the amount written in cents rounded half up.
+    A SHA-256 over the fund, installment, date, type and amount, in that order, joined by
+    `TRANSACTION_ID_SEPARATOR`, with the amount rounded half up to cents. Changing the fields,
+    their order or the separator changes every derived ID (see docs/data-contract.md).
     """
     cents = br_decimal("amount_paid").try_cast(STORED_DECIMAL).cast("string")
     parts = [
