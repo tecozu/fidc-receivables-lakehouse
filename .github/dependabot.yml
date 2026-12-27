@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Keep the GitHub Actions used in CI up to date. Dependabot opens a pull
+  # request when a newer version exists, so CI never changes without review.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
