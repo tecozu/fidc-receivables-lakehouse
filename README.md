@@ -3,7 +3,9 @@
 [![CI](https://github.com/tecozu/fidc-receivables-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/tecozu/fidc-receivables-lakehouse/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![dbt](https://img.shields.io/badge/dbt-1.10%2B-orange)
-![DuckDB](https://img.shields.io/badge/DuckDB-warehouse-yellow)
+![DuckDB](https://img.shields.io/badge/DuckDB-local%20warehouse-yellow)
+![Spark](https://img.shields.io/badge/PySpark-quality%20gate-e25a1c)
+![Databricks](https://img.shields.io/badge/Databricks-Lakeflow%20%2B%20Bundles-ff3621)
 
 A daily valuation pipeline for a **receivables investment fund**. It ingests the
 files a fund administrator delivers each business day, keeps an event ledger of
@@ -18,6 +20,8 @@ and net portfolio value for each fund. Every step is idempotent, reproducible an
 All data is **synthetic**. A seeded generator simulates realistic portfolios:
 late payments, partial settlements, defaults, cancellations, and deliberately broken
 rows that test the quality gate.
+
+![Fund overview dashboard, one fund at a time (synthetic data)](docs/images/dashboard-overview.png)
 
 ## Architecture
 
@@ -49,6 +53,23 @@ is keyed by a transaction ID that the administrator supplies, or that the pipeli
 derives as a hash when the file has none. Keys are unique per fund. The full field list,
 rules and known limits are in [`docs/data-contract.md`](docs/data-contract.md).
 
+## Design decisions
+
+- **Quality rules exist once, in Spark.** A pandas copy of the rules and a parity test between the two
+  were built first, then deleted: the test had found three real divergences (NULL handling, float vs
+  decimal, `trim` vs `strip`). Two copies cost more than they were worth, and native Spark plus dbt is
+  the usual pattern on Databricks.
+- **Bronze rejects nothing.** Every row lands as text. Rules can change and silver can be rebuilt
+  without asking the administrator to resend files.
+- **Money is decimal, never float.** Parity between DuckDB and Databricks found 30 one-cent
+  differences caused by rounding doubles; amounts are now `decimal(18,2)`.
+- **Reruns replace, never duplicate.** The snapshot is an incremental `delete+insert` on `as_of_date`,
+  so reprocessing a day is safe.
+- **`file_id` is a content hash.** A corrected file re-sent under the same name is a new version, and
+  dbt keeps the latest by `ingested_at`.
+- **One set of tables per fund.** A new fund is a registry entry, not new code; the trade-off is that
+  dbt unions the per-fund tables through one macro.
+
 ## Adding a fund
 
 1. Add it to `src/fidc_lakehouse/funds.yaml` with a layout per event. Use an existing layout
@@ -73,7 +94,8 @@ uv venv && uv pip install -e ".[dev]"     # or: python -m venv .venv && pip inst
 fidc demo                                 # generate Q1-2026 data and backfill every business day
 ```
 
-Then explore the warehouse:
+The demo generates the synthetic files, loads them through the Spark rules and builds one snapshot
+per business day, then runs the dbt tests. Then explore the warehouse:
 
 ```bash
 duckdb data/warehouse.duckdb "select * from marts.rpt_fund_daily_summary order by as_of_date desc limit 4"
@@ -96,7 +118,7 @@ describes everything, so `databricks bundle deploy` makes the workspace match th
 | Piece | Where | What it does |
 |---|---|---|
 | Schemas and landing volume | `resources/schemas.yml` | Bronze, silver, meta and landing, in Unity Catalog |
-| Ingestion pipeline | `resources/pipeline.yml`, `pipelines/` | Lakeflow pipeline: Auto Loader into bronze, the Spark rules into silver, **one set of tables per fund** so a fund's files or failure never block another |
+| Ingestion pipeline | `resources/pipeline.yml`, `pipelines/` | Lakeflow pipeline: Auto Loader into bronze, the Spark rules into silver, **one set of tables per fund**, so a fund with no files yet, or with a bad header, blocks no other fund. A runtime failure inside one fund's branch has not been tested (see Next steps) |
 | Daily job `fidc_daily` | `resources/jobs.yml` | Checks that `as_of_date` is a business day (a weekend or holiday skips the rest and still succeeds), delivers the day's files, runs `ingest`, then `dbt build`. dbt only starts if ingestion succeeded. The weekday schedule ships **paused** |
 | Backfill job `fidc_backfill` | `resources/jobs.yml`, `jobs/make_dates.py` | Builds the lineage once, reads the business days from `dim_calendar`, builds one snapshot per day in a sequential loop, then runs every test |
 | Dashboard `FIDC daily valuation` | `resources/dashboard.yml`, `dashboards/fidc.lvdash.json` | AI/BI dashboard with a fund selector: VP (present value), PDD (loss provision), VPL (net asset value), receivables by age and due month, payments received, and a data-quality page. Defined as code in the bundle |
@@ -109,13 +131,11 @@ straight to landing and this step would be removed.
 dbt reads the per-fund tables through one macro (`dbt/macros/silver.sql`), so the models
 are the same on DuckDB and on Databricks.
 
-![Fund overview dashboard, one fund at a time (synthetic data)](docs/images/dashboard-overview.png)
-
 **Status.** The pipeline and both jobs are deployed and verified. The daily job checks the
 calendar (a weekend or holiday skips the rest and still succeeds), delivers the day's files,
 ingests and builds. The backfill rebuilt the whole first quarter (61 business days) in about
-47 minutes and passed the full test suite. Governance (column masks, grants) and a dashboard
-are not built.
+47 minutes and passed the full test suite. Governance (column masks, grants) is not built;
+see "What would change in production" below and "Next steps".
 
 **What would change in production.** The data here is synthetic. With real data, taxpayer IDs
 (`debtor_doc`, `seller_doc`, `counterparty_doc`) would get Unity Catalog column masks and a `pii`
@@ -176,7 +196,7 @@ src/fidc_lakehouse/
   business_calendar.py       B3 holidays (Easter-based rules) and business-day math
   pipeline.py / cli.py       daily run, backfill, demo
 pipelines/                   Lakeflow pipeline code (bronze and silver tables, one set per fund)
-resources/                   bundle resources: schemas, pipeline, jobs
+resources/                   bundle resources: schemas, pipeline, jobs, dashboard
 jobs/                        notebooks the jobs run: check_calendar, deliver_files, make_dates
 dashboards/                  the AI/BI dashboard as code (.lvdash.json)
 scripts/                     check_parity (DuckDB vs Databricks), draw_lineage, build_wheel, check_prod_sql
