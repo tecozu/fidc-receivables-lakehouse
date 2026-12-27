@@ -118,7 +118,7 @@ describes everything, so `databricks bundle deploy` makes the workspace match th
 | Piece | Where | What it does |
 |---|---|---|
 | Schemas and landing volume | `resources/schemas.yml` | Bronze, silver, meta and landing, in Unity Catalog |
-| Ingestion pipeline | `resources/pipeline.yml`, `pipelines/` | Lakeflow pipeline: Auto Loader into bronze, the Spark rules into silver, **one set of tables per fund**, so a fund with no files yet, or with a bad header, blocks no other fund. A runtime failure inside one fund's branch has not been tested (see Next steps) |
+| Ingestion pipeline | `resources/pipeline.yml`, `pipelines/` | Lakeflow pipeline: Auto Loader into bronze, the Spark rules into silver, **one set of tables per fund**, so a fund with no files yet, or with a bad header, blocks no other fund. A runtime failure in one fund's table does not stop the other funds' tables (tested, see "Failure isolation") |
 | Daily job `fidc_daily` | `resources/jobs.yml` | Checks that `as_of_date` is a business day (a weekend or holiday skips the rest and still succeeds), delivers the day's files, runs `ingest`, then `dbt build`. dbt only starts if ingestion succeeded. The weekday schedule ships **paused** |
 | Backfill job `fidc_backfill` | `resources/jobs.yml`, `jobs/make_dates.py` | Builds the lineage once, reads the business days from `dim_calendar`, builds one snapshot per day in a sequential loop, then runs every test |
 | Dashboard `FIDC daily valuation` | `resources/dashboard.yml`, `dashboards/fidc.lvdash.json` | AI/BI dashboard with a fund selector: VP (present value), PDD (loss provision), VPL (net asset value), receivables by age and due month, payments received, and a data-quality page. Defined as code in the bundle |
@@ -149,6 +149,23 @@ DuckDB and from Databricks row by row (counts exactly, money to one cent, ratios
 relative tolerance). For the 61 days of the sample quarter, all 122 rows match. Its first
 run found 30 differences: the provision was rounded to cents in floating point, and the two
 engines round a half-cent differently. Money is now `decimal(18,2)` from the rounding on.
+
+## Failure isolation
+
+Tested on Databricks (dev): the silver view `alpha_acquisitions` was made to fail at execution time
+(a temporary `assert_true` that is always false, removed afterwards).
+
+- The failing view was retried and then marked `FAILED`. Every other flow of the update, including
+  all of BETA's tables and ALPHA's other tables, finished `COMPLETED`. The failed table kept its
+  previous rows.
+- The **update as a whole** ended `FAILED` ("failed more than 2 times"), and a failed update is
+  retried automatically.
+- So isolation holds **per table**, not per run. Because `fidc_daily` starts dbt only if ingestion
+  succeeds, one fund's failure would hold back dbt for every fund. That follows from the job's
+  design and was not run as a job.
+- Not covered: a failure in a fund's streaming (bronze) table, and a healthy fund that is still
+  running when the update gives up. Here BETA's last flows finished about 20 s before the update
+  was marked failed, after ALPHA's first failure.
 
 ## Valuation logic
 
@@ -225,8 +242,9 @@ It is not built for production. What would come next, roughly in order:
   no analyst access to bronze, silver or the rejected rows.
 - **Alerts.** Email on job failure, and an alert on the rejection rate.
 - **Scheduling.** Turn on the weekday schedule of `fidc_daily`, which ships paused.
-- **Failure isolation.** Test what happens when one fund's branch fails during execution, and whether
-  the other funds still finish.
+- **Failure isolation at the job level.** Today one fund's failure fails the whole ingestion update, so
+  `fidc_daily` does not start dbt for any fund (see "Failure isolation"). One pipeline per fund, or a
+  dbt run that skips the failed fund, would fix that.
 - **Per-fund incremental models**, so one fund can be recalculated alone.
 - **Renegotiation events** (term extension with a provision floor).
 
